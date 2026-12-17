@@ -1,54 +1,21 @@
-# Synopso — Claude Code Guide
+# Synopso developer guide
 
-## What this project does
+Use [README.md](README.md) for setup, credentials, scheduling and known failure modes.
+For an offline check, run the PDF parser directly as shown in the README.
+Both `--test` and a normal run send real messages and use model credentials.
 
-Synopso is a daily pipeline that scrapes HuggingFace Papers, downloads ArXiv PDFs, summarizes them with any LLM via LiteLLM, and delivers summaries to a Telegram channel.
+## Change points
 
-## Running locally
+- Run the CLI with `python -m core.main`. Its `summarize_batch()` function
+  schedules five summaries at a time, then the main loop sends them in order.
+- `core/fetch_papers.py` returns a list of `core.models.Paper` instances with
+  `filepath_local` populated. Check HTTP status, timeouts and handling of
+  malformed HTML before adding another source.
+- `core/parsers/pdf_parser.py` extracts text with pypdf.
+- `core/summarizers/summarize.py` owns the LiteLLM Router and Tenacity retry
+  policy. Edit the prompt in `core/templates/summarize_paper.py`.
+- `core/share/telegram.py` owns Telegram delivery. Add new channels alongside
+  it and wire them into the orchestration in `core/main.py`.
 
-```bash
-uv sync                          # install deps
-uv run python -m core.main       # full run
-uv run python -m core.main --test  # test with local PDF, skips HF/ArXiv fetch
-```
-
-Required env vars: `MODEL` (LiteLLM model string), the matching provider API key, `TG_BOT_TOKEN`, `TG_CHANNEL_ID`. See `.env.example` for all provider options.
-
-## Code architecture
-
-The pipeline flows linearly through these modules:
-
-1. `core/fetch_papers.py` — scrapes HuggingFace Papers → fetches ArXiv metadata → downloads PDFs to `papers/` (parallel, 8 threads)
-2. `core/parsers/pdf_parser.py` — extracts text from PDFs via PyPDF; `PDFParser("pypdf")` is the only supported backend
-3. `core/summarizers/summarize.py` — calls LiteLLM `acompletion()` async; model is set via `MODEL` env var; prompts are in `core/templates/summarize_paper.py`
-4. `core/share/telegram.py` — sends formatted Markdown messages to Telegram channel
-
-`core/main.py` is the orchestrator. `summarize_batch()` processes 5 papers concurrently via `asyncio.gather`.
-
-## Key design decisions
-
-- **LiteLLM for provider-agnostic LLM calls**: `litellm.acompletion(model=MODEL, ...)` works with OpenAI, Anthropic, Azure, Bedrock, Vertex, Ollama, and more. Switching providers is just an env var change.
-- **Model string format**: `provider/model-name` (e.g. `openai/gpt-4o-mini`, `anthropic/claude-3-5-haiku-20241022`, `azure/my-deployment`). LiteLLM reads the right API key env var automatically per provider.
-- **Async for I/O-heavy stages**: summarization and Telegram sends use asyncio. PDF downloads use ThreadPoolExecutor because `requests` is synchronous.
-- **Batch size = 5**: balances provider rate limits vs. throughput. Adjust in `summarize_batch(batch_size=...)`.
-- **No retry logic on PDF download**: if ArXiv is slow, downloads fail silently. This is a known gap.
-
-## Adding features
-
-**Switch LLM provider**: set `MODEL` in your `.env` to any LiteLLM-supported model string and provide the matching API key. No code changes needed.
-
-**New output channel** (e.g., Slack, Discord): add a module under `core/share/` following the same async pattern as `telegram.py`, then wire it into `core/main.py`.
-
-**New paper source**: add a fetcher function in `core/fetch_papers.py` that returns `List[Paper]` with `filepath_local` populated.
-
-## Dependencies
-
-Managed via `uv`. To add a package:
-```bash
-uv add <package>
-```
-
-Dev tools go in the `dev` group:
-```bash
-uv add --dev <package>
-```
+Use `uv add <package>` for runtime dependencies and `uv add --dev <package>`
+for development tools. Keep credentials out of source control.

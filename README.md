@@ -1,98 +1,72 @@
 # Synopso
 
-Synopso fetches the day's top AI research papers from [HuggingFace Papers](https://huggingface.co/papers), summarizes them using any LLM via [LiteLLM](https://docs.litellm.ai), and sends the summaries to a Telegram channel.
+Turn the [Hugging Face daily papers page](https://huggingface.co/papers)
+into a Telegram digest. Each post includes the paper's title, authors, a
+five or six sentence summary and the arXiv link. The prompt asks the model
+to stick to the paper. Check the original before relying on a summary.
 
-## How it works
+## Try the PDF parser offline
 
-1. Scrapes the HuggingFace papers page to get the day's curated ArXiv papers
-2. Downloads PDFs from ArXiv in parallel (8 workers)
-3. Extracts text from each PDF
-4. Summarizes each paper with your chosen LLM (batched, async)
-5. Sends formatted summaries to a Telegram channel
-
-## Setup
-
-**Requirements:** Python 3.12+, [uv](https://github.com/astral-sh/uv)
+Use Python 3.12+ and [uv](https://github.com/astral-sh/uv). From a fresh checkout run
 
 ```bash
-git clone https://github.com/yourusername/synopso
+git clone https://github.com/karanjakhar7/synopso.git
 cd synopso
-uv sync
-cp .env.example .env  # then fill in your keys
+uv sync --locked
+uv run python -c 'from core.parsers.pdf_parser import PDFParser; print(len(PDFParser().extract_text("test/test.pdf")))'
 ```
 
-### Environment variables
+After installation, the last command parses [test/test.pdf](test/test.pdf)
+and prints the character count. It needs no credentials and makes no provider calls.
 
-Set `MODEL` to any [LiteLLM-supported model string](https://docs.litellm.ai/docs/providers) and provide the matching API key for your provider:
+## Send the first digest
 
-| Provider | `MODEL` | Key env var |
-|----------|---------|-------------|
-| OpenAI | `openai/gpt-4o-mini` | `OPENAI_API_KEY` |
-| Anthropic | `anthropic/claude-3-5-haiku-20241022` | `ANTHROPIC_API_KEY` |
-| Azure OpenAI | `azure/your-deployment` | `AZURE_API_KEY`, `AZURE_API_BASE`, `AZURE_API_VERSION` |
-| Google Vertex | `vertex_ai/gemini-1.5-flash` | `VERTEXAI_PROJECT`, `VERTEXAI_LOCATION` |
-| AWS Bedrock | `bedrock/anthropic.claude-...` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION_NAME` |
-| Ollama (local) | `ollama/llama3` | *(none)* |
+**Both `--test` and the daily run send the extracted text to your configured
+model and post to Telegram.** Start with a private test channel. The model
+provider may charge for each paper.
 
-Plus Telegram credentials:
-```
-TG_BOT_TOKEN=
-TG_CHANNEL_ID=
-```
+1. Copy [.env.example](.env.example) to `.env` if you haven't already.
+2. Set `MODEL` and the matching [LiteLLM provider credentials](https://docs.litellm.ai/docs/providers).
+   The default is `openai/gpt-4o-mini` with `OPENAI_API_KEY`.
+3. Create a bot with [BotFather](https://t.me/botfather), give it permission
+   to post to the destination channel and set `TG_BOT_TOKEN` and `TG_CHANNEL_ID`.
+4. Choose one command below. The CLI reads process environment variables.
+   Pass `--env-file .env` to uv when using a local file.
 
-- **Telegram**: Create a bot via [@BotFather](https://t.me/botfather), add it to your channel, and get the channel ID.
+| Command | Effect |
+| --- | --- |
+| `uv run --env-file .env python -m core.main --test` | Send one summary using the sample PDF and placeholder title, author and URL. |
+| `uv run --env-file .env python -m core.main` | Fetch today's list, download PDFs to `papers/`, summarize and post each paper. |
+| `uv run --env-file .env python -m core.main --cleanup` | Run the daily pipeline and delete the PDFs it processed after attempting delivery. |
 
-## Usage
+## How a paper becomes a post
 
-```bash
-# Run the full pipeline
-uv run python -m core.main
+1. [fetch_papers.py](core/fetch_papers.py) reads article links from the daily
+   page. Eight worker threads fetch arXiv metadata and PDFs.
+2. [pdf_parser.py](core/parsers/pdf_parser.py) extracts text with pypdf.
+   The [prompt](core/templates/summarize_paper.py) includes the whole text,
+   so image-only or very long papers need special handling.
+3. [main.py](core/main.py) schedules batches of five papers. The
+   [summarizer](core/summarizers/summarize.py) uses a LiteLLM Router.
+   `LLM_RPM` and `LLM_TPM` configure request and token limits when nonzero.
+   `LLM_NUM_RETRIES` counts **total Tenacity attempts**, three by default.
+   The wait between attempts grows exponentially, up to 60 seconds.
+4. After all summaries finish, [telegram.py](core/share/telegram.py) sends
+   Markdown messages sequentially. It logs Telegram errors and continues.
 
-# Test with a local PDF (no network fetch, sends to Telegram)
-uv run python -m core.main --test
-```
+## Scheduling and recovery
 
-Downloaded PDFs are saved to `papers/` in the project root (git-ignored).
+The program runs once per invocation. For a daily 08:00 cron job, replace the
+paths below and create `logs/` first. Use the scheduler's local timezone.
 
-## Project structure
-
-```
-synopso/
-├── core/
-│   ├── main.py              # Entry point and pipeline orchestration
-│   ├── models.py            # Paper dataclass
-│   ├── fetch_papers.py      # HuggingFace scraping + ArXiv PDF download
-│   ├── parsers/
-│   │   └── pdf_parser.py    # PDF text extraction (PyPDF)
-│   ├── summarizers/
-│   │   └── summarize.py     # LiteLLM summarization
-│   ├── templates/
-│   │   └── summarize_paper.py  # LLM prompt templates
-│   └── share/
-│       └── telegram.py      # Telegram message delivery
-└── test/
-    └── test.pdf             # Sample PDF for --test mode
+```cron
+0 8 * * * cd /path/to/synopso && /path/to/uv run --env-file .env python -m core.main >> logs/synopso.log 2>&1
 ```
 
-## Tech stack
-
-| Component | Library |
-|-----------|---------|
-| Web scraping | beautifulsoup4 + lxml |
-| HTTP | requests |
-| PDF parsing | pypdf |
-| LLM | litellm (any provider) |
-| Telegram | python-telegram-bot |
-| Concurrency | asyncio + ThreadPoolExecutor |
-| Package manager | uv |
-
-## Automating with cron
-
-To run daily (e.g. every morning at 8am):
-
-```
-0 8 * * * cd /path/to/synopso && uv run python -m core.main >> logs/synopso.log 2>&1
-```
+A fetch, parse or final summarization failure can stop the run before delivery.
+Check logs and the channel before retrying. A successful process exit can still
+include Telegram errors, and rerunning can send duplicate posts. Leave off
+`--cleanup` when investigating missing posts.
 
 ## License
 
